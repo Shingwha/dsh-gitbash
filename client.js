@@ -10,10 +10,13 @@ window.__ModuleLoader__.load({
     const SETTINGS = 'gitbash-shell'
 
     const zh = {
+      summary: '在 Windows 上用 Git Bash 运行 bash 工具，取代 PowerShell。',
       bashPath: 'bash.exe 路径',
       bashPathHint: '留空自动探测 Git for Windows：Program Files\\Git\\bin、Program Files (x86)\\Git\\bin、LocalAppData\\Programs\\Git\\bin，再从 PATH 推导（跳过 WSL 的 WindowsApps 别名）。',
       timeoutMs: '默认超时（毫秒）',
       timeoutMsHint: '前台命令的默认超时；单次调用可覆盖，上限 600000 毫秒。留空恢复默认。',
+      maxOutputBytes: '单流输出上限（字节）',
+      maxOutputBytesHint: '标准输出与标准错误各自的内存保留上限；超出部分会溢出写入临时文件。留空恢复默认（64000）。',
       promptHint: '注入 Git Bash 模型提示',
       promptHintHint: '向系统提示加入路径转换、cygpath 与受限会话的升级指引。',
       save: '保存',
@@ -26,10 +29,13 @@ window.__ModuleLoader__.load({
       invalidNumber: '请输入正数；留空使用默认值。',
     }
     const en = {
+      summary: 'Runs the bash tool through Git Bash on Windows instead of PowerShell.',
       bashPath: 'bash.exe path',
       bashPathHint: 'Empty auto-detects Git for Windows: Program Files\\Git\\bin, Program Files (x86)\\Git\\bin, LocalAppData\\Programs\\Git\\bin, then PATH-derived installs (WSL WindowsApps aliases are skipped).',
       timeoutMs: 'Default timeout (ms)',
       timeoutMsHint: 'Default foreground timeout; a call may override it, capped at 600000 ms. Empty restores the default.',
+      maxOutputBytes: 'Output cap per stream (bytes)',
+      maxOutputBytesHint: 'In-memory retention cap per stdout/stderr stream; larger output spills to a temporary file. Empty restores the default (64000).',
       promptHint: 'Inject the Git Bash prompt hint',
       promptHintHint: 'Adds path conversion, cygpath, and confined-session guidance to the system prompt.',
       save: 'Save',
@@ -60,18 +66,23 @@ window.__ModuleLoader__.load({
     }
 
     /** The staged form fields; each write happens only when SettingsForm saves. */
+    function positiveNumberField(field) {
+      return {
+        ...UI.settingsNumberField(field),
+        parse(text) {
+          const trimmed = text.trim()
+          if (trimmed === '') return { kind: 'clear' }
+          const value = Number(trimmed)
+          return Number.isFinite(value) && value > 0 ? { kind: 'set', value } : undefined
+        },
+      }
+    }
+
     function createForm(scope) {
       const form = new UI.SettingsFormModel(scope, [
         UI.settingsTextField('bashPath'),
-        {
-          ...UI.settingsNumberField('timeoutMs'),
-          parse(text) {
-            const trimmed = text.trim()
-            if (trimmed === '') return { kind: 'clear' }
-            const value = Number(trimmed)
-            return Number.isFinite(value) && value > 0 ? { kind: 'set', value } : undefined
-          },
-        },
+        positiveNumberField('timeoutMs'),
+        positiveNumberField('maxOutputBytes'),
         {
           field: 'promptHint',
           format: value => (value === false ? 'false' : 'true'),
@@ -84,6 +95,7 @@ window.__ModuleLoader__.load({
         ...form.shell(),
         bashPath: form.field('bashPath'),
         timeoutMs: form.field('timeoutMs'),
+        maxOutputBytes: form.field('maxOutputBytes'),
         promptHint: form.field('promptHint'),
       }))
       return { state, actions: form.actions(), dispose: () => form.dispose() }
@@ -91,9 +103,11 @@ window.__ModuleLoader__.load({
 
     function Panel(props) {
       const { t } = props
+      if (props.view === 'summary') return t('summary')
       const state = props.useGitbashSettings(snapshot => snapshot)
       const bashId = React.useId()
       const timeoutId = React.useId()
+      const outputId = React.useId()
       const disabled = !state.writable || state.saving
       const fieldLabels = {
         overriddenLabel: t('overridden'),
@@ -121,6 +135,7 @@ window.__ModuleLoader__.load({
         },
           valueField(bashId, 'bashPath', { placeholder: 'C:\\Program Files\\Git\\bin\\bash.exe' }),
           valueField(timeoutId, 'timeoutMs', { numeric: true }),
+          valueField(outputId, 'maxOutputBytes', { numeric: true }),
           h('div', { className: 'dgb-toggle' },
             h('div', { className: 'dgb-toggle-copy' },
               h('span', { className: 'dgb-toggle-title' }, t('promptHint')),

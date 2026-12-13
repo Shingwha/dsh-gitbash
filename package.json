@@ -1,6 +1,6 @@
 {
   "name": "dsh-gitbash",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "description": "DeepSeek Harness plugin that runs the bash tool through Git Bash on Windows instead of PowerShell.",
   "type": "module",
   "license": "MIT",
@@ -37,6 +37,7 @@
   "files": [
     "index.js",
     "client.js",
+    "src",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
@@ -45,6 +46,10 @@
     "README.zh.md",
     "LICENSE"
   ],
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check index.js && node --check client.js && node --test"
+  },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.5"
   },

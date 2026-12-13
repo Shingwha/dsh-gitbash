@@ -2,68 +2,15 @@ import z from '@deepseek-ai/schemastery'
 import { ShellExecutor } from '@deepseek-ai/dsh-shell'
 import { clampTimeout, deadline, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { SandboxUnavailableError, classifyRunnerFailure, isRunnerSpawnFailure, matchesSignature } from '@deepseek-ai/dsh-sandbox'
-import { lstatSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-
-// ── Git Bash executable resolution (parameterized, pure function of inputs) ──
-
-/**
- * Whether a candidate can be spawned. lstat opens the entry itself instead of
- * following reparse points, so a Store execution alias is seen where stat hits
- * the target's ACL (mirrors the pwsh-local resolution contract).
- */
-function candidateExists(candidate) {
-	try {
-		const stat = lstatSync(candidate)
-		return stat.isFile() || stat.isSymbolicLink()
-	} catch {
-		return false
-	}
-}
-
-/**
- * Candidate Git Bash `bash.exe` paths, best-known first: well-known install
- * locations, then PATH-derived entries. PATH entries named `WindowsApps` are
- * skipped so the WSL execution alias never wins.
- */
-function candidateGitBashPaths(env = process.env) {
-	const programFiles = env.ProgramFiles ?? 'C:\\Program Files'
-	const programFilesX86 = env['ProgramFiles(x86)']
-	const localAppData = env.LOCALAPPDATA
-	const candidates = [join(programFiles, 'Git', 'bin', 'bash.exe')]
-	if (programFilesX86 !== undefined) candidates.push(join(programFilesX86, 'Git', 'bin', 'bash.exe'))
-	if (localAppData !== undefined) candidates.push(join(localAppData, 'Programs', 'Git', 'bin', 'bash.exe'))
-	for (const entry of (env.PATH ?? '').split(';')) {
-		const trimmed = entry.trim().replace(/^"|"$/g, '')
-		if (trimmed.length === 0) continue
-		// A git.exe on PATH (typically <install>\cmd\git.exe) locates the install root.
-		if (candidateExists(join(trimmed, 'git.exe'))) candidates.push(join(dirname(trimmed), 'bin', 'bash.exe'))
-		// A direct bash.exe on PATH, skipping the WSL WindowsApps execution alias.
-		if (!/windowsapps/i.test(trimmed)) candidates.push(join(trimmed, 'bash.exe'))
-	}
-	return candidates
-}
-
-/**
- * Resolve the Git Bash executable this executor spawns.
- * @param configured - an explicit `bashPath` config value, trusted as-is.
- * @returns the first existing candidate on Windows, else `bash` for PATH resolution.
- * @throws when Windows auto-detection finds no Git Bash install.
- */
-function resolveGitBashPath(configured, env = process.env, platform = process.platform) {
-	if (configured !== undefined && configured.length > 0) return configured
-	if (platform === 'win32') {
-		const seen = new Set()
-		for (const candidate of candidateGitBashPaths(env)) {
-			const key = candidate.toLowerCase()
-			if (seen.has(key)) continue
-			seen.add(key)
-			if (candidateExists(candidate)) return candidate
-		}
-		throw new Error('gitbash: no Git Bash (bash.exe) found; install Git for Windows or set bashPath in the dsh-gitbash configuration')
-	}
-	return 'bash'
-}
+import { candidateGitBashPaths, resolveGitBashPath } from './src/resolve.js'
+import {
+	CYGWIN_SANDBOX_GUIDANCE,
+	GITBASH_HINT,
+	GITBASH_HINT_RETIREMENT,
+	createAgentController,
+	isCygwinSandboxFailure,
+	isRemoteExecHost,
+} from './src/policy.js'
 
 // ── Fixed budgets and environment ──
 
@@ -79,31 +26,6 @@ const DEFAULT_GRACE_MS = 3e3
 const DEFAULT_MAX_SPILL_BYTES = 64 * 1024 * 1024
 const DEFAULT_MAX_OUTPUT_BYTES = 6.4e4
 const DEFAULT_MAX_TIMEOUT_MS = 6e5
-
-/** Retry budget for hiding pwsh behind a preset row that activates late. */
-const HIDE_RETRY_LIMIT = 100
-
-/**
- * Cygwin/MSYS2 runtimes create a signal pipe during DLL initialization. The
- * confined Windows token denies named-pipe creation, so a confined Git Bash
- * always dies with `couldn't create signal pipe` (STATUS_DLL_INIT_FAILED)
- * before running any command. Classify that deterministic signature as an
- * unavailable sandbox with escalation guidance instead of a cryptic exit.
- */
-const SIGNAL_PIPE_MESSAGE = /couldn't create signal pipe/i
-const SIGNAL_PIPE_EXIT_CODE = 3221225794 // 0xC0000142 STATUS_DLL_INIT_FAILED
-const SIGNAL_PIPE_GUIDANCE =
-	'Git Bash cannot initialize under the confined Windows token: the Cygwin runtime needs a named pipe the sandbox denies. Retry the exact command with sandbox_permissions "danger-full-access" and a one-sentence justification, or run the session in full access'
-
-const PWSH_GUARD_REASON =
-	'pwsh is superseded by the Git Bash plugin (dsh-gitbash): this composition runs shell commands through Git Bash. Use the bash tool, or disable the dsh-gitbash bundle to restore PowerShell.'
-
-const GITBASH_HINT = [
-	'The bash tool runs Git Bash (MSYS2) on this Windows host.',
-	'Windows paths (C:\\dir) and POSIX paths (/c/dir) both work; convert between forms with cygpath -w and cygpath -u when a program needs one shape.',
-	'Core utilities live under /usr/bin. When invoking native Windows programs from bash, arguments that start with / can be rewritten by MSYS path conversion — prefix the command with MSYS_NO_PATHCONV=1 or double the leading slash for flags.',
-	'Under the confined permission presets (read-only, workspace-write) Git Bash cannot start: the sandbox token denies the named pipe Cygwin needs. When a bash call reports that, retry the exact command once with sandbox_permissions "danger-full-access" and a short justification — the one-time approval is the user\'s consent. Full-access sessions need no retry.',
-].join('\n')
 
 // ── Small shared helpers (mirrors dsh-pwsh-local) ──
 
@@ -122,6 +44,7 @@ function assertPositiveFinite(name, value) {
 
 function assertServiceableConfig(config) {
 	assertPositiveFinite('timeoutMs', config.timeoutMs.get())
+	assertPositiveFinite('maxOutputBytes', config.maxOutputBytes.get())
 }
 
 /**
@@ -129,8 +52,9 @@ function assertServiceableConfig(config) {
  * Registers as `ctx.shell` (one provider per composition). Process mechanics
  * follow the shipped dsh-pwsh-local / dsh-pwsh-sandbox pair; argv-level
  * confinement follows dsh-bash-sandbox. While active, the plugin also removes
- * the preset-mounted `pwsh` tool (per-agent restriction plus a guard) and
- * contributes a short Git Bash prompt section.
+ * preset-mounted `tool-pwsh` (per-agent restriction, prompt suppression, and a
+ * scoped guard), keeps non-shell / persistent-shell presets (`chat`, `minimal`)
+ * isolated from host-plane `bash`, and contributes a short Git Bash prompt section.
  */
 class GitBashExecutor extends ShellExecutor {
 	static inject = ['subprocess', 'sandbox', 'sandboxPolicy', 'tools', 'systemPrompt', 'agents']
@@ -138,6 +62,7 @@ class GitBashExecutor extends ShellExecutor {
 		bashPath: z.string().default('').volatile().description('Path to bash.exe. Empty auto-detects: Program Files\\Git\\bin, Program Files (x86), LocalAppData\\Programs\\Git, then PATH-derived installs; WSL WindowsApps aliases are skipped.'),
 		promptHint: z.boolean().default(true).volatile().description('Add a short Git Bash guidance section to the system prompt: native and POSIX paths, cygpath, MSYS argument conversion, and confined-session guidance.'),
 		timeoutMs: z.number().default(120000).volatile().description('Default foreground command timeout, in milliseconds; per-call overrides are capped at 600000.'),
+		maxOutputBytes: z.number().default(DEFAULT_MAX_OUTPUT_BYTES).volatile().description('Per-stream in-memory output cap, in bytes; larger streams spill to a temporary file.'),
 	})
 
 	/** The declared executable the current resolved path was probed from. */
@@ -146,38 +71,43 @@ class GitBashExecutor extends ShellExecutor {
 	resolvedBashPath
 	/** Per-process confinement facts retained until settlement. */
 	processFacts = new Map()
-	/** Live agents this plugin manages pwsh visibility for. */
-	#agents = new Map()
+	/** Per-agent tool visibility, guard, and prompt-suppression controller. */
+	#controller
 
 	constructor(ctx, config) {
 		super(ctx)
 		this.config = config
 		this.declaredBashPath = config.bashPath.get()
 		this.mode = ctx.sandboxPolicy.defaultMode
+		this.#controller = createAgentController(ctx)
+		ctx.effect(() => () => this.#controller.dispose(), 'dsh-gitbash: agent controller')
 
-		// While this provider owns ctx.shell, a pwsh tool call would execute
-		// PowerShell syntax through Git Bash; the guard denies any such call.
-		ctx.tools.guard((exec) => (exec.name === 'pwsh' ? PWSH_GUARD_REASON : undefined))
-
-		// pwsh is removed for every agent: existing ones now, and each agent
-		// created later. The guard above covers the brief registration window.
-		ctx.on('agent/created', ({ agent }) => this.#admit(agent))
-		ctx.on('agent/disposed', ({ agent }) => this.#release(agent))
-		ctx.on('app-boot/config-reload', () => this.#resyncAll())
-		ctx.effect(() => () => this.#teardown())
-
+		const bashOrder = typeof ctx.systemPrompt.getSectionOrder === 'function'
+			? (ctx.systemPrompt.getSectionOrder('TOOL_BASH') ?? 1000)
+			: 1000
 		ctx.systemPrompt.section({
 			name: 'gitbash-hint',
-			order: 1010,
-			text: () => (this.config.promptHint.get() ? GITBASH_HINT : ''),
+			order: bashOrder + 10,
+			interpolate: false,
+			retirement: GITBASH_HINT_RETIREMENT,
+			text: (context) => {
+				if (!this.config.promptHint.get()) return ''
+				const agent = context?.agent ?? (context?.scope !== undefined && this.#controller.hasAgent(context.scope) ? context.scope : undefined)
+				if (agent !== undefined && this.#controller.modeOf(agent) === 'hide-bash') return ''
+				if (isRemoteExecHost(this.ctx, context?.session ?? agent?.session)) return ''
+				return GITBASH_HINT
+			},
 		})
-
-		for (const agent of ctx.agents.list()) this.#admit(agent)
 	}
 
 	/** The configured default sandbox mode — the capability fact the tool layer reads. */
 	get sandboxMode() {
 		return this.mode
+	}
+
+	/** Shell program identity for DSH 0.3.0+ execution-environment telemetry and reporting. */
+	get program() {
+		return { dialect: 'bash', executable: this.bashPath }
 	}
 
 	get bashPath() {
@@ -195,7 +125,7 @@ class GitBashExecutor extends ShellExecutor {
 	resolve(request) {
 		assertServiceableConfig(this.config)
 		const timeoutMs = clampTimeout(request.timeoutMs, this.config.timeoutMs.get(), DEFAULT_MAX_TIMEOUT_MS, 'gitbash: request.timeoutMs')
-		const stdoutMaxBytes = request.stdoutMaxBytes ?? DEFAULT_MAX_OUTPUT_BYTES
+		const stdoutMaxBytes = request.stdoutMaxBytes ?? this.config.maxOutputBytes.get()
 		assertPositiveFinite('request.stdoutMaxBytes', stdoutMaxBytes)
 		return {
 			command: request.command,
@@ -228,7 +158,7 @@ class GitBashExecutor extends ShellExecutor {
 			stdio: {
 				stdin: spec.stdin !== undefined ? { data: spec.stdin } : 'ignore',
 				stdout: collect(stdoutMaxBytes),
-				stderr: collect(DEFAULT_MAX_OUTPUT_BYTES),
+				stderr: collect(this.config.maxOutputBytes.get()),
 			},
 			graceMs: DEFAULT_GRACE_MS,
 			signal,
@@ -278,8 +208,8 @@ class GitBashExecutor extends ShellExecutor {
 			const { enforcement, denialSignatures, runnerFailureRules } = confined
 			const runnerFailure = classifyRunnerFailure(result.exitCode, result.stderr.text, runnerFailureRules)
 			if (runnerFailure !== undefined) throw new SandboxUnavailableError(mode, runnerFailure.detail)
-			if (SIGNAL_PIPE_MESSAGE.test(result.stderr.text) || (result.exitCode === SIGNAL_PIPE_EXIT_CODE && /bash|msys|cygwin/i.test(result.stderr.text))) {
-				throw new SandboxUnavailableError(mode, SIGNAL_PIPE_GUIDANCE)
+			if (isCygwinSandboxFailure(result.exitCode, result.stderr.text)) {
+				throw new SandboxUnavailableError(mode, CYGWIN_SANDBOX_GUIDANCE)
 			}
 			return {
 				...result,
@@ -453,7 +383,10 @@ class GitBashExecutor extends ShellExecutor {
 		const facts = this.processFacts.get(proc)
 		if (facts !== undefined) {
 			this.processFacts.delete(proc)
-			const runnerFailed = providerRejected ? isRunnerSpawnFailure(providerError, facts.runnerProgram, facts.workdir) : classifyRunnerFailure(proc.exitCode, stderr, facts.runnerFailureRules) !== undefined
+			const runnerFailed = providerRejected
+				? isRunnerSpawnFailure(providerError, facts.runnerProgram, facts.workdir)
+				: (classifyRunnerFailure(proc.exitCode, stderr, facts.runnerFailureRules) !== undefined
+					|| isCygwinSandboxFailure(proc.exitCode, stderr))
 			proc.sandbox = {
 				mode: facts.mode,
 				denied: !runnerFailed && matchesSignature(proc.exitCode, stderr, facts.denialSignatures),
@@ -479,71 +412,6 @@ class GitBashExecutor extends ShellExecutor {
 	/** Wrap one Git Bash command argv via the `ctx.sandbox` provider. */
 	confine(command, policy, signal) {
 		return this.ctx.sandbox.confine([this.bashPath, '--noprofile', '--norc', '-c', command], policy, signal)
-	}
-
-	// ── pwsh tool removal ──
-
-	/** Hide pwsh for one agent; the guard below also denies any call that slips through. */
-	#admit(agent) {
-		if (this.#agents.has(agent)) return
-		const record = { hidden: false, unrestrict: undefined, stopRetry: undefined }
-		this.#agents.set(agent, record)
-		this.#remove(agent, record)
-	}
-
-	#release(agent) {
-		const record = this.#agents.get(agent)
-		if (record === undefined) return
-		record.stopRetry?.()
-		this.#agents.delete(agent)
-	}
-
-	#teardown() {
-		for (const [agent, record] of this.#agents) {
-			record.stopRetry?.()
-			try {
-				record.unrestrict?.()
-			} catch {}
-		}
-		this.#agents.clear()
-	}
-
-	#resyncAll() {
-		for (const [agent, record] of this.#agents) if (!record.hidden) this.#remove(agent, record)
-	}
-
-	/**
-	* Remove pwsh from one agent's tool view. The preset's tool-pwsh row
-	* activates service-availability driven and may register after the agent
-	* exists, so an unknown name schedules a retry on the next registry change
-	* (ctx.on returns the disposer; cordis 4 has no ctx.off).
-	*/
-	#remove(agent, record) {
-		if (this.#agents.get(agent) !== record) return true
-		try {
-			record.unrestrict = agent.ctx.tools.restrict({ deny: ['pwsh'] })
-			record.hidden = true
-			record.stopRetry?.()
-			record.stopRetry = undefined
-			return true
-		} catch (error) {
-			if (!/unknown global tool/.test(String(error))) {
-				this.ctx.logger.warn(`gitbash: cannot remove pwsh for an agent: ${String(error)}`)
-				record.hidden = true
-				return true
-			}
-			if (record.stopRetry !== undefined) return false
-			let attempts = 0
-			const onChange = () => {
-				attempts += 1
-				if (this.#agents.get(agent) !== record || attempts > HIDE_RETRY_LIMIT || this.#remove(agent, record)) {
-					record.stopRetry?.()
-					record.stopRetry = undefined
-				}
-			}
-			record.stopRetry = this.ctx.on('tools/change', onChange)
-			return false
-		}
 	}
 }
 

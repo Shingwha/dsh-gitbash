@@ -6,9 +6,12 @@
 # row is disabled while this bundle is installed. Disabling or removing this
 # bundle drops this patch layer and restores the shipped pwsh rows.
 
-# 1) Take the Windows pwsh executor offline. POSIX keeps its shipped state
-#    (the base row is already disabled there).
+# 1) Take the Windows pwsh executor and host-plane pwsh tool offline. POSIX
+#    keeps its shipped state (both base rows are already disabled there).
 - id: pwsh-sandbox
+  disabled: true
+
+- id: tool-pwsh
   disabled: true
 
 # 2) Mount the Git Bash executor as the ctx.shell provider. Windows-only:
@@ -23,9 +26,10 @@
 
 # 3) Re-enable the official bash tool row on the host plane for Windows. The
 #    web layer disables host shell-tool rows because presets own them; on
-#    win32 the standard preset mounts only pwsh, so the host-plane bash tool
-#    becomes the single bash registration every agent inherits. On POSIX the
-#    preset already provides bash, so the row stays disabled to avoid a
-#    duplicate registration.
+#    win32 presets that consume ctx.shell (`standard`, `cordis`, `ptc`) mount
+#    only `tool-pwsh`, so this host-plane `bash` row serves them while the
+#    plugin hides `bash` from non-shell / persistent-shell presets (`chat`,
+#    `minimal`). On POSIX presets already provide `bash`, so the row stays
+#    disabled to avoid a duplicate registration.
 - id: tool-bash
   disabled: !!js process.platform !== 'win32'
